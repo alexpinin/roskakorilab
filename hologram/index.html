@@ -1,0 +1,952 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no"/>
+  <title>Call</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #71ffff;
+      font-family: sans-serif;
+      overflow: hidden;
+    }
+
+    #preCallScreen {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 20px;
+    }
+
+    #preCallScreen input {
+      background: #111;
+      color: #71ffff;
+      border: 1px solid #71ffff;
+      padding: 10px 14px;
+      font-size: 16px;
+      width: 260px;
+      max-width: 90vw;
+      text-align: center;
+    }
+
+    #preCallScreen button {
+      background: #222;
+      color: #71ffff;
+      border: 1px solid #71ffff;
+      padding: 10px 24px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+
+    #preCallScreen .row {
+      display: flex;
+      gap: 8px;
+    }
+
+    #preCallStatus {
+      font-size: 12px;
+      color: #71ffff;
+      min-height: 1em;
+    }
+
+    #inCallScreen {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      display: none;
+    }
+
+    #incomingVideo {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #incomingCanvas {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      display: block;
+    }
+
+    #outgoingVideo {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #outgoingCanvas {
+      position: absolute;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%) scaleX(-1); /* mirror the video */
+      width: 20vw;
+      aspect-ratio: 3 / 4;
+      background: #000;
+      display: block;
+      pointer-events: none;
+      border: 1px solid #71ffff;
+    }
+
+    #controls {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+    }
+
+    #controls button {
+      background: #000;
+      color: #71ffff;
+      border: 1px solid #71ffff;
+      padding: 8px 16px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    #muteBtn {
+      text-decoration: line-through;
+      text-decoration-style: solid;
+      text-decoration-thickness: 3px;
+    }
+
+    #inCallStatus {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      color: #71ffff;
+      font-size: 18px;
+      pointer-events: none;
+      display: none;
+    }
+  </style>
+</head>
+
+<body>
+
+<div id="preCallScreen">
+  <label for="roomInput"></label><input id="roomInput" placeholder="room name" autocomplete="off"/>
+  <div class="row">
+    <button id="hostBtn">HOST</button>
+    <button id="joinBtn">JOIN</button>
+  </div>
+  <div id="preCallStatus"></div>
+</div>
+
+<div id="inCallScreen">
+  <canvas id="incomingCanvas"></canvas>
+  <video id="incomingVideo" autoplay playsinline></video>
+  <div id="controls">
+    <button id="muteBtn">MIC</button>
+    <button id="previewBtn">PREVIEW</button>
+    <button id="fullBtn">FULL</button>
+    <button id="endBtn">END</button>
+  </div>
+  <video id="outgoingVideo" autoplay playsinline muted></video>
+  <canvas id="outgoingCanvas"></canvas>
+</div>
+<div id="inCallStatus"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+
+  // ===== UI STATE =====
+
+  const hostBtn = document.getElementById('hostBtn');
+  const joinBtn = document.getElementById('joinBtn');
+  const muteBtn = document.getElementById('muteBtn');
+  const previewBtn = document.getElementById('previewBtn');
+  const fullBtn = document.getElementById('fullBtn');
+  const endBtn = document.getElementById('endBtn');
+
+  const inCallStatus = document.getElementById('inCallStatus');
+  const preCallStatus = document.getElementById('preCallStatus');
+  const incomingVideo = document.getElementById('incomingVideo');
+  const incomingCanvas = document.getElementById('incomingCanvas');
+  const outgoingVideo = document.getElementById('outgoingVideo');
+  const outgoingCanvas = document.getElementById('outgoingCanvas');
+
+  const roomInput = document.getElementById('roomInput');
+  const inCallScreen = document.getElementById('inCallScreen');
+  const preCallScreen = document.getElementById('preCallScreen');
+
+  function setInCallStatus(s) {
+    inCallStatus.textContent = s || '';
+    inCallStatus.style.display = s ? 'block' : 'none';
+  }
+
+  function setPreCallStatus(s) {
+    preCallStatus.textContent = s;
+  }
+
+  function updateShareUrl(r) {
+    const params = new URLSearchParams(location.search);
+    params.set('room', encodeURIComponent(r));
+    history.replaceState(null, '', `?${params}`);
+  }
+
+  function setIncomingStream(stream) {
+    incomingVideo.srcObject = stream;
+    if (stream) {
+      incomingVideo.addEventListener('loadedmetadata', startRenderLoop, {once: true});
+    }
+  }
+
+  function setOutgoingStream(stream) {
+    outgoingVideo.srcObject = stream;
+    if (stream) {
+      outgoingVideo.addEventListener('loadedmetadata', startRenderLoop, {once: true});
+      outgoingVideo.play();
+    }
+  }
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    fitCanvasToClient(incomingCanvas, dpr);
+    fitCanvasToClient(outgoingCanvas, dpr);
+  }
+
+  function fitCanvasToClient(canvas, dpr) {
+    canvas.width = Math.round(canvas.clientWidth * dpr);
+    canvas.height = Math.round(canvas.clientHeight * dpr);
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+
+  function getRoomInputValue() {
+    return roomInput.value;
+  }
+
+  function setRoomInputValue(v) {
+    roomInput.value = v;
+  }
+
+  function inCallScreenHide() {
+    inCallScreen.style.display = 'none';
+  }
+
+  function inCallScreenBlock() {
+    inCallScreen.style.display = 'block';
+  }
+
+  function preCallScreenHide() {
+    preCallScreen.style.display = 'none';
+  }
+
+  function preCallScreenShow() {
+    preCallScreen.style.display = 'flex';
+  }
+
+  function updateMuteBtn(mute) {
+    muteBtn.style.textDecoration = mute ? 'line-through' : 'none';
+    muteBtn.style.textDecorationThickness = '3px';
+  }
+
+
+  // ===== INIT ====
+
+  setRoomInputValue(new URLSearchParams(location.search).get('room') || '')
+
+  hostBtn.addEventListener('click', hostCall);
+
+  joinBtn.addEventListener('click', joinCall);
+
+  muteBtn.addEventListener('click', toggleMute);
+
+  previewBtn.addEventListener('click', togglePreview);
+
+  fullBtn.addEventListener('click', toggleFullscreen);
+
+  endBtn.addEventListener('click', endCall);
+
+  document.addEventListener('visibilitychange', acquireWakeLock);
+
+  window.addEventListener('beforeunload', cleanup);
+
+  // ===== CALL MANAGEMENT =====
+
+  let localPeer = null;
+  let localStream = null;
+  let activeCall = null;
+  let screenWakeLock = null;
+  let wakeLockPending = false;
+
+  async function hostCall() {
+    const input = getRoomInputValue();
+    const room = sanitizeRoom(input);
+    if (!room) {
+      setPreCallStatus('enter a room name');
+      return;
+    }
+
+    updateShareUrl(room);
+    setPreCallStatus('starting as host…');
+
+    try {
+      await initLocalStream();
+      setOutgoingStream(localStream)
+    } catch (e) {
+      setPreCallStatus('camera/mic denied: ' + e.message);
+      return;
+    }
+
+    try {
+      const hostId = getHostId(room);
+      localPeer = await createPeer(hostId);
+    } catch (e) {
+      if (e.type === 'unavailable-id') {
+        setPreCallStatus('room already has a host');
+      } else {
+        setPreCallStatus('signaling error: ' + (e.type || e.message));
+      }
+      return;
+    }
+
+    localPeer.on('call', call => {
+      activeCall = call;
+      activeCall.answer(localStream);
+      activeCall.on('stream', attachRemoteStream);
+      activeCall.on('close', () => setInCallStatus('peer left'));
+      activeCall.on('error', err => setInCallStatus('call error: ' + err));
+    });
+
+    localPeer.on('disconnected', () => {
+      setInCallStatus('reconnecting…');
+      localPeer.reconnect();
+    });
+
+    preCallScreenHide();
+    inCallScreenBlock();
+    setInCallStatus('waiting for peer');
+    acquireWakeLock();
+  }
+
+  async function joinCall() {
+    const input = getRoomInputValue();
+    const room = sanitizeRoom(input);
+    if (!room) {
+      setPreCallStatus('enter a room name');
+      return;
+    }
+
+    updateShareUrl(room);
+    setPreCallStatus('joining…');
+
+    try {
+      await initLocalStream();
+      setOutgoingStream(localStream)
+    } catch (e) {
+      setPreCallStatus('camera/mic denied: ' + e.message);
+      return;
+    }
+
+    try {
+      const joinerId = getJoinerId(room);
+      localPeer = await createPeer(joinerId);
+    } catch (e) {
+      setPreCallStatus('signaling error: ' + (e.type || e.message));
+      return;
+    }
+
+    preCallScreenHide();
+    inCallScreenBlock();
+    setInCallStatus('calling host…');
+
+    const hostId = getHostId(room);
+    const call = localPeer.call(hostId, localStream);
+    if (!call) {
+      setInCallStatus('call failed - is the host up?');
+      return;
+    }
+
+    activeCall = call;
+    activeCall.on('stream', attachRemoteStream);
+    activeCall.on('close', () => setInCallStatus('peer left'));
+    activeCall.on('error', err => setInCallStatus('call error: ' + err));
+
+    acquireWakeLock();
+  }
+
+  function endCall() {
+    try {
+      if (activeCall) {
+        activeCall.close();
+      }
+      if (localPeer) {
+        localPeer.destroy();
+      }
+      if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+      }
+    } catch (e) {
+    }
+
+    activeCall = null;
+    localPeer = null;
+    localStream = null;
+
+    if (renderFrameId !== null) {
+      cancelAnimationFrame(renderFrameId);
+      renderFrameId = null;
+    }
+    renderStarted = false;
+    latestMask = null;
+    latestFace = null;
+
+    setOutgoingStream(null);
+    setIncomingStream(null);
+    updateMuteBtn(true);
+    setInCallStatus('');
+    setPreCallStatus('');
+    inCallScreenHide();
+    preCallScreenShow();
+    releaseWakeLock();
+  }
+
+  function toggleMute() {
+    if (!localStream) {
+      return;
+    }
+
+    const tracks = localStream.getAudioTracks();
+
+    if (!tracks.length) {
+      return;
+    }
+    const on = tracks[0].enabled === false;
+    tracks.forEach(t => t.enabled = on);
+
+    updateMuteBtn(!on);
+  }
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(e => console.error(e));
+    } else {
+      document.documentElement.requestFullscreen().catch(e => console.error(e));
+    }
+  }
+
+  function togglePreview() {
+    const hidden = outgoingCanvas.style.display === 'none';
+    outgoingCanvas.style.display = hidden ? 'block' : 'none';
+  }
+
+  async function initLocalStream() {
+    if (localStream) {
+      return localStream;
+    }
+
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: {width: {ideal: 640}, height: {ideal: 480}},
+      audio: true
+    });
+
+    localStream.getAudioTracks().forEach(t => t.enabled = false);
+    return localStream;
+  }
+
+  function attachRemoteStream(stream) {
+    setIncomingStream(stream);
+    setInCallStatus('');
+  }
+
+  function acquireWakeLock() {
+    if (document.hidden || !localPeer || screenWakeLock || wakeLockPending || !('wakeLock' in navigator)) {
+      return;
+    }
+
+    wakeLockPending = true;
+
+    navigator.wakeLock.request('screen')
+      .then(lock => {
+        screenWakeLock = lock;
+        lock.addEventListener('release', () => {
+          if (screenWakeLock === lock) {
+            screenWakeLock = null;
+          }
+        });
+      })
+      .catch(e => {
+        console.warn('wake lock failed', e)
+      })
+      .finally(() => {
+        wakeLockPending = false;
+      });
+  }
+
+  function releaseWakeLock() {
+    if (!screenWakeLock) {
+      return;
+    }
+    screenWakeLock.release().catch(() => {
+    });
+    screenWakeLock = null;
+  }
+
+  function cleanup() {
+    if (activeCall) {
+      activeCall.close();
+    }
+    if (localPeer) {
+      localPeer.destroy();
+    }
+    if (localStream) {
+      localStream.getTracks().forEach(t => t.stop());
+    }
+  }
+
+
+  // ===== HEAD CUTOUT (segmentation + face crop) =====
+
+  const detectIntervalMs = 66; // ~ 15 fps
+  const incomingCanvasContext = incomingCanvas.getContext('2d');
+  const outgoingCanvasContext = outgoingCanvas.getContext('2d');
+
+  let segmenter = null;
+  let faceDetector = null;
+  let latestMask = null;
+  let latestFace = null;
+
+  let maskCanvas = null;
+  let maskCanvasContext = null;
+  let offCanvas = null;
+  let offCanvasContext = null;
+
+  let lastSegTimeMs = 0;
+  let lastFaceTimeMs = 0;
+
+  let renderStarted = false;
+  let renderFrameId = null;
+
+
+  loadFaceDetector();
+
+  async function loadFaceDetector() {
+    try {
+      const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+      const {FilesetResolver, ImageSegmenter, FaceDetector} = await import(`${base}/vision_bundle.mjs`);
+      const vision = await FilesetResolver.forVisionTasks(`${base}/wasm`);
+
+      segmenter = await ImageSegmenter.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        outputCategoryMask: false,
+        outputConfidenceMasks: true
+      });
+
+      faceDetector = await FaceDetector.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        minDetectionConfidence: 0.5
+      });
+
+    } catch (e) {
+      console.warn('tasks-vision init failed', e);
+    }
+  }
+
+  function startRenderLoop() {
+    if (renderStarted) {
+      return;
+    }
+
+    renderStarted = true;
+    resizeCanvas();
+    renderFrameId = requestAnimationFrame(renderFrame);
+  }
+
+  function updateMask(timeMs) {
+    if (!segmenter || document.hidden || timeMs - lastSegTimeMs <= detectIntervalMs) {
+      return;
+    }
+
+    lastSegTimeMs = timeMs;
+
+    try {
+      const video = segmenter.segmentForVideo(incomingVideo, timeMs);
+      const mask = video && video.confidenceMasks && video.confidenceMasks[0];
+      if (!mask) {
+        return;
+      }
+
+      if (!maskCanvas) {
+        maskCanvas = document.createElement('canvas');
+        maskCanvasContext = maskCanvas.getContext('2d');
+      }
+      if (maskCanvas.width !== mask.width || maskCanvas.height !== mask.height) {
+        maskCanvas.width = mask.width;
+        maskCanvas.height = mask.height;
+      }
+
+      const personProbabilityValues = mask.getAsFloat32Array();
+      const img = maskCanvasContext.createImageData(mask.width, mask.height);
+      for (let i = 0, rgba = 0; i < personProbabilityValues.length; i++, rgba += 4) {
+        const pixelAlpha = (personProbabilityValues[i] * 255) | 0;
+        img.data[rgba] = 255;
+        img.data[rgba + 1] = 255;
+        img.data[rgba + 2] = 255;
+        img.data[rgba + 3] = pixelAlpha;
+      }
+
+      maskCanvasContext.putImageData(img, 0, 0);
+      latestMask = maskCanvas;
+      mask.close();
+
+    } catch (e) {
+      console.warn('segmenter aborted', e);
+      segmenter = null;
+    }
+  }
+
+  function updateFace(timeMs) {
+    if (!faceDetector || document.hidden || timeMs - lastFaceTimeMs <= detectIntervalMs) {
+      return;
+    }
+
+    lastFaceTimeMs = timeMs;
+
+    try {
+      const video = faceDetector.detectForVideo(incomingVideo, timeMs);
+      if (video && video.detections && video.detections.length > 0) {
+        const b = video.detections[0].boundingBox;
+        latestFace = {
+          cx: b.originX + b.width / 2,
+          cy: b.originY + b.height / 2,
+          w: b.width,
+          h: b.height
+        };
+      } else {
+        latestFace = null;
+      }
+    } catch (e) {
+      console.warn('face detector aborted', e);
+      faceDetector = null;
+    }
+  }
+
+  function renderFrame(timeMs) {
+    renderFrameId = requestAnimationFrame(renderFrame);
+
+    if (document.hidden) {
+      return;
+    }
+
+    resizeCanvas();
+    renderIncoming(timeMs);
+    renderOutgoing();
+  }
+
+  function renderIncoming(timeMs) {
+    if (incomingVideo.readyState < 2) {
+      return;
+    }
+
+    const videoWidth = incomingVideo.videoWidth;
+    const videoHeight = incomingVideo.videoHeight;
+    if (!videoWidth || !videoHeight) {
+      return;
+    }
+
+    updateMask(timeMs);
+    updateFace(timeMs);
+
+    const canvasWidth = incomingCanvas.width;
+    const canvasHeight = incomingCanvas.height;
+
+    incomingCanvasContext.fillStyle = '#000'; // black
+    incomingCanvasContext.fillRect(0, 0, canvasWidth, canvasHeight);
+
+    if (!latestMask || !latestFace) {
+      return;
+    }
+
+    if (!offCanvas) {
+      offCanvas = document.createElement('canvas');
+      offCanvasContext = offCanvas.getContext('2d');
+    }
+    if (offCanvas.width !== videoWidth || offCanvas.height !== videoHeight) {
+      offCanvas.width = videoWidth;
+      offCanvas.height = videoHeight;
+    }
+
+    offCanvasContext.globalCompositeOperation = 'source-over';
+    offCanvasContext.clearRect(0, 0, videoWidth, videoHeight);
+    offCanvasContext.drawImage(incomingVideo, 0, 0, videoWidth, videoHeight);
+
+    offCanvasContext.globalCompositeOperation = 'destination-in';
+    offCanvasContext.drawImage(latestMask, 0, 0, videoWidth, videoHeight);
+
+    const headCenterX = latestFace.cx;
+    const headCenterY = latestFace.cy - latestFace.h * 0.05;
+    const maskRadiusX = latestFace.w * 0.60;
+    const maskRadiusY = latestFace.h * 0.80;
+
+    offCanvasContext.globalCompositeOperation = 'destination-in';
+    offCanvasContext.beginPath();
+    offCanvasContext.ellipse(headCenterX, headCenterY, maskRadiusX, maskRadiusY, 0, 0, Math.PI * 2);
+    offCanvasContext.fillStyle = '#000'; // black
+    offCanvasContext.fill();
+
+    applyHologramTint(offCanvas, offCanvasContext);
+
+    const scale = Math.min(canvasWidth / (maskRadiusX * 2), canvasHeight / (maskRadiusY * 2));
+    const centerX = canvasWidth / 2;
+    const centerY = maskRadiusY * scale;
+
+    drawWithInterference(
+      offCanvas,
+      centerX - headCenterX * scale,
+      centerY - headCenterY * scale,
+      videoWidth * scale,
+      videoHeight * scale,
+      timeMs
+    );
+  }
+
+  function renderOutgoing() {
+    if (outgoingVideo.readyState < 2) {
+      return;
+    }
+
+    const videoWidth = outgoingVideo.videoWidth;
+    const videoHeight = outgoingVideo.videoHeight;
+    if (!videoWidth || !videoHeight) {
+      return;
+    }
+
+    const canvasWidth = outgoingCanvas.width;
+    const canvasHeight = outgoingCanvas.height;
+    if (!canvasWidth || !canvasHeight) {
+      return;
+    }
+
+    const zoom = 0.7;
+    const canvasAspect = canvasWidth / canvasHeight;
+    let cropHeight = videoHeight * zoom;
+    let cropWidth = cropHeight * canvasAspect;
+    if (cropWidth > videoWidth) {
+      cropWidth = videoWidth * zoom;
+      cropHeight = cropWidth / canvasAspect;
+    }
+    const sourceX = (videoWidth - cropWidth) / 2;
+    const sourceY = (videoHeight - cropHeight) / 2;
+
+    outgoingCanvasContext.drawImage(
+      outgoingVideo,
+      sourceX, sourceY, cropWidth, cropHeight,
+      0, 0, canvasWidth, canvasHeight
+    );
+
+    applyHologramTint(outgoingCanvas, outgoingCanvasContext);
+  }
+
+
+  // ===== HOLOGRAM TINT =====
+
+  const hologramColor = '#71ffff';
+
+  const tintBrightnessBoost = 1.15;
+  const tintLuminanceFadeLow = 0.08;
+  const tintLuminanceFadeHigh = 0.25;
+
+  const colorChannelMax = 255;
+
+  function smoothstep(edgeLow, edgeHigh, value) {
+    const t = Math.max(0, Math.min(1, (value - edgeLow) / (edgeHigh - edgeLow)));
+    return t * t * (3 - 2 * t);
+  }
+
+  function parseHexColor(hex) {
+    const value = parseInt(hex.slice(1), 16);
+    return {
+      red: ((value >> 16) & 0xff) / colorChannelMax,
+      green: ((value >> 8) & 0xff) / colorChannelMax,
+      blue: (value & 0xff) / colorChannelMax
+    };
+  }
+
+  function applyHologramTint(canvas, context) {
+    const tint = parseHexColor(hologramColor);
+    const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+    const pixels = imageData.data;
+
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i + 3] === 0) {
+        continue;
+      }
+
+      const colorChannelCount = 3;
+      const luminance = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / (colorChannelCount * colorChannelMax);
+      const fade = smoothstep(tintLuminanceFadeLow, tintLuminanceFadeHigh, luminance);
+      const intensity = luminance * tintBrightnessBoost * fade * colorChannelMax;
+
+      pixels[i] = Math.min(colorChannelMax, intensity * tint.red);
+      pixels[i + 1] = Math.min(colorChannelMax, intensity * tint.green);
+      pixels[i + 2] = Math.min(colorChannelMax, intensity * tint.blue);
+    }
+    context.putImageData(imageData, 0, 0);
+  }
+
+
+  // ===== SIGNAL INTERFERENCE =====
+
+  const tearLineCount = 320;
+  const tearBandCount = 30;
+  const tearHz = 18;
+
+  // Horizontal jitter amplitudes, as a fraction of canvas width.
+  const tearLineAmp = 0.025;
+  const tearDriftAmp = 0.01;
+  const tearBandAmp = 0.08;
+  const tearBigAmp = 0.12;
+
+  // Hash-threshold gates: when tearHash() >= gate the kick fires.
+  // 0.7 → ~30% of bands jitter per tick; 0.9 → ~10% of lines get a big jump.
+  const tearBandKickGate = 0.7;
+  const tearBigKickGate = 0.9;
+
+  function tearHash(x, y) {
+    const s = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+    return s - Math.floor(s);
+  }
+
+  function tearJitter(line, tBucket) {
+    let jitter = (tearHash(line, tBucket) - 0.5) * tearLineAmp;
+    jitter += (tearHash(line * 1.7, tBucket * 0.5) - 0.5) * tearDriftAmp;
+
+    const band = Math.floor(line * tearBandCount / tearLineCount);
+    const bandKick = tearHash(band, tBucket + 3) >= tearBandKickGate ? 1 : 0;
+    jitter += (tearHash(band, tBucket) - 0.5) * tearBandAmp * bandKick;
+
+    const bigKick = tearHash(line, tBucket + 11) >= tearBigKickGate ? 1 : 0;
+    jitter += (tearHash(line + 3, tBucket) - 0.5) * tearBigAmp * bigKick;
+
+    return jitter;
+  }
+
+  function drawWithInterference(srcCanvas, destTopLeftX, destTopLeftY, destWidth, destHeight, timeMs) {
+    const canvasWidth = incomingCanvas.width;
+    const canvasHeight = incomingCanvas.height;
+    const srcCanvasWidth = srcCanvas.width;
+    const srcCanvasHeight = srcCanvas.height;
+
+    const tBucket = Math.floor(timeMs * tearHz / 1000);
+
+    for (let line = 0; line < tearLineCount; line++) {
+      const stripStartsY = Math.floor((line * canvasHeight) / tearLineCount);
+      const stripNextY = Math.floor(((line + 1) * canvasHeight) / tearLineCount);
+      const stripH = stripNextY - stripStartsY;
+      if (stripH <= 0) {
+        continue;
+      }
+
+      let srcY = ((stripStartsY - destTopLeftY) / destHeight) * srcCanvasHeight;
+      let srcStripH = (stripH / destHeight) * srcCanvasHeight;
+      let clippedDstY = stripStartsY;
+      let clippedDstH = stripH;
+
+      if (srcY < 0) {
+        const cut = -srcY;
+        srcY = 0;
+        srcStripH -= cut;
+        clippedDstY += (cut / srcCanvasHeight) * destHeight;
+        clippedDstH -= (cut / srcCanvasHeight) * destHeight;
+      }
+      if (srcY + srcStripH > srcCanvasHeight) {
+        const cut = srcY + srcStripH - srcCanvasHeight;
+        srcStripH -= cut;
+        clippedDstH -= (cut / srcCanvasHeight) * destHeight;
+      }
+      if (srcStripH <= 0) {
+        continue;
+      }
+
+      const jitterPx = tearJitter(line, tBucket) * canvasWidth;
+
+      // +1 on destination height closes sub-pixel gaps between strips; the
+      // overlap into the next strip is invisible because adjacent strips
+      // draw the same underlying content shifted by a similar amount.
+      incomingCanvasContext.drawImage(
+        srcCanvas,
+        0, srcY, srcCanvasWidth, srcStripH,
+        destTopLeftX + jitterPx, clippedDstY, destWidth, clippedDstH + 1
+      );
+    }
+  }
+
+
+  // ===== UTILITY FUNCTIONS =====
+
+  const appPrefix = '019da71e-e16e-70da-b7c3-1161b724aec7'
+
+  function getHostId(room) {
+    return appPrefix + '-' + room;
+  }
+
+  function getJoinerId(room) {
+    return appPrefix + '-' + room + '-joiner';
+  }
+
+  function sanitizeRoom(s) {
+    return s.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  function createPeer(peerId) {
+    return new Promise((resolve, reject) => {
+
+      const peer = new peerjs.Peer(peerId, {
+        host: '0.peerjs.com', port: 443, secure: true,
+        config: {
+          iceServers: [
+            {urls: 'stun:stun.l.google.com:19302'},
+            {urls: 'stun:stun1.l.google.com:19302'}
+          ]
+        }
+      });
+
+      const timeout = setTimeout(() => reject(new Error('signaling timeout')), 15000);
+
+      peer.on('open', () => {
+        clearTimeout(timeout);
+        resolve(peer);
+      });
+
+      peer.on('error', err => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+    });
+  }
+
+</script>
+</body>
+
+</html>
